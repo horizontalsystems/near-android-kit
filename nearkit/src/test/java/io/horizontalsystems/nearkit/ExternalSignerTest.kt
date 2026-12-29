@@ -284,6 +284,23 @@ class ExternalSignerTest {
         assertEquals(emptyList<Pair<String, String>>(), near.requests)
     }
 
+    /** A key the account does not have: the node says so, and the signer is never asked. */
+    @Test
+    fun signerWhoseKeyIsNotOnTheAccountIsRefusedBeforeSigning() {
+        val otherPublicKey = otherKey.generatePublicKey().encoded
+        val signer = TestSigner(otherPublicKey) { sign(otherKey, it) }
+        near.answer("query", FakeNear.error("UNKNOWN_ACCESS_KEY"), FakeNear.error("UNKNOWN_ACCESS_KEY"))
+
+        assertThrows<TransactionSender.SendError.AccessKeyNotFound> { sender.send(signer, "bob.near", transfer) }
+        assertThrows<TransactionSender.SendError.AccessKeyNotFound> { kit.signTransaction("bob.near", transfer, signer) }
+
+        val lookups = calls("query")
+        assertEquals(2, lookups.size)
+        lookups.forEach { assertTrue(it, it.contains(PublicKey(otherPublicKey).toString())) }
+        assertEquals(0, signer.messages.size)
+        assertNothingSent()
+    }
+
     /** The failed send must not hold the queue: the next one goes through. */
     @Test
     fun sendAfterRefusedSignatureStillWorks() {
