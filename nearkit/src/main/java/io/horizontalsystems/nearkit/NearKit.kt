@@ -28,7 +28,9 @@ import io.horizontalsystems.nearkit.transaction.FtActions
 import io.horizontalsystems.nearkit.transaction.MessagePayload
 import io.horizontalsystems.nearkit.transaction.SignedMessage
 import io.horizontalsystems.nearkit.transaction.SignedTransaction
+import io.horizontalsystems.nearkit.transaction.ISigner
 import io.horizontalsystems.nearkit.transaction.Signer
+import io.horizontalsystems.nearkit.transaction.Signing
 import io.horizontalsystems.nearkit.transaction.TransactionSender
 import io.horizontalsystems.nearkit.transaction.TransactionSender.SendError
 import com.google.gson.JsonObject
@@ -43,6 +45,7 @@ import kotlinx.coroutines.flow.map
 import java.math.BigInteger
 import java.net.URL
 import java.util.Objects
+import io.horizontalsystems.nearkit.transaction.Transaction as UnsignedTransaction
 
 class NearKit internal constructor(
     /** The account the kit syncs and signs for: implicit (64 hex) or named. */
@@ -217,8 +220,7 @@ class NearKit internal constructor(
     // ---- sending ----
 
     /** Sends NEAR. A named receiver must exist; implicit receivers are created by the transfer. */
-    suspend fun sendNear(receiverId: String, amount: BigInteger): Transaction {
-        val signer = requireSigner()
+    suspend fun sendNear(receiverId: String, amount: BigInteger, signer: ISigner): Transaction {
         requireReceiver(receiverId)
         require(amount.signum() > 0) { "Amount must be positive" }
         return send(signer, receiverId, listOf(Action.Transfer(amount)))
@@ -238,8 +240,8 @@ class NearKit internal constructor(
         amount: BigInteger,
         memo: String? = null,
         estimate: FtTransferEstimate? = null,
+        signer: ISigner,
     ): Transaction {
-        val signer = requireSigner()
         requireFtReceiver(contractId, receiverId)
         require(amount.signum() > 0) { "Amount must be positive" }
         val storageDeposit = ftStorageDepositRequired(contractId, receiverId)
@@ -250,34 +252,83 @@ class NearKit internal constructor(
     }
 
     /** Signs and submits arbitrary actions, e.g. a swap deposit or a WalletConnect request. */
-    suspend fun sendTransaction(receiverId: String, actions: List<Action>): Transaction {
-        val signer = requireSigner()
+    suspend fun sendTransaction(receiverId: String, actions: List<Action>, signer: ISigner): Transaction {
         AccountId.validate(receiverId)
         require(actions.isNotEmpty()) { "No actions" }
         return send(signer, receiverId, actions)
     }
 
     /** Signs without submitting, with a fresh nonce and block hash. */
-    suspend fun signTransaction(receiverId: String, actions: List<Action>): SignedTransaction {
-        val signer = requireSigner()
+    suspend fun signTransaction(receiverId: String, actions: List<Action>, signer: ISigner): SignedTransaction {
         AccountId.validate(receiverId)
         return transactionSender.sign(signer, receiverId, actions)
     }
 
     /**
      * Signs a transaction someone else built (WalletConnect `near_signTransaction`). The signer id
-     * and public key must be this kit's; the nonce and block hash are taken as given.
+     * must be this kit's account and the public key the signer's, otherwise
+     * [SendError.SignerMismatch]; the nonce and block hash are taken as given.
      */
-    fun signTransaction(transaction: io.horizontalsystems.nearkit.transaction.Transaction): SignedTransaction {
+    suspend fun signTransaction(transaction: UnsignedTransaction, signer: ISigner): SignedTransaction {
+        if (transaction.signerId != accountId) throw SendError.SignerMismatch()
+        return Signing.sign(transaction, signer)
+    }
+
+    /**
+     * Signs a NEP-413 message (WalletConnect `near_signMessage`). Only a full-access key of the
+     * account signs: a dApp verifies the signature against the account's keys.
+     */
+    suspend fun signMessage(payload: MessagePayload, signer: ISigner): SignedMessage =
+        transactionSender.sign(payload, signer)
+
+    // ---- sending with the key the kit holds ----
+    //
+    // The calls of a kit made from a seed or private key. Each one runs the ISigner call of the
+    // same name with that key.
+
+    @Deprecated(OWN_KEY_DEPRECATION)
+    suspend fun sendNear(receiverId: String, amount: BigInteger): Transaction =
+        sendNear(receiverId, amount, requireSigner().keySigner)
+
+    @Deprecated(OWN_KEY_DEPRECATION)
+    suspend fun sendFt(
+        contractId: String,
+        receiverId: String,
+        amount: BigInteger,
+        memo: String? = null,
+        estimate: FtTransferEstimate? = null,
+    ): Transaction = sendFt(contractId, receiverId, amount, memo, estimate, requireSigner().keySigner)
+
+    @Deprecated(OWN_KEY_DEPRECATION)
+    suspend fun sendTransaction(receiverId: String, actions: List<Action>): Transaction =
+        sendTransaction(receiverId, actions, requireSigner().keySigner)
+
+    @Deprecated(OWN_KEY_DEPRECATION)
+    suspend fun signTransaction(receiverId: String, actions: List<Action>): SignedTransaction =
+        signTransaction(receiverId, actions, requireSigner().keySigner)
+
+    /**
+     * Not suspending, unlike the [ISigner] overload. A transaction naming another account or
+     * public key throws [IllegalArgumentException].
+     */
+    @Deprecated(OWN_KEY_DEPRECATION)
+    fun signTransaction(transaction: UnsignedTransaction): SignedTransaction {
         val signer = requireSigner()
         require(transaction.signerId == accountId) { "Transaction is for signer ${transaction.signerId}" }
         return signer.sign(transaction)
     }
 
-    /** Signs a NEP-413 message for WalletConnect `near_signMessage`. */
+    /**
+     * Not suspending, unlike the [ISigner] overload, and so without its check that the key has
+     * full access to the account.
+     */
+    @Deprecated(OWN_KEY_DEPRECATION)
     fun signMessage(payload: MessagePayload): SignedMessage {
         val signer = requireSigner()
-        return SignedMessage(accountId, signer.publicKey, signer.sign(payload))
+        val hash = payload.hash()
+        val signature = signer.keySigner.signature(hash)
+        Signing.verify(signature, hash, signer.publicKey)
+        return SignedMessage(accountId, signer.publicKey, signature)
     }
 
     /**
@@ -292,7 +343,7 @@ class NearKit internal constructor(
         return tx
     }
 
-    private suspend fun send(signer: Signer, receiverId: String, actions: List<Action>): Transaction {
+    private suspend fun send(signer: ISigner, receiverId: String, actions: List<Action>): Transaction {
         val tx = transactionSender.send(signer, receiverId, actions)
         syncAfterSend()
         return tx
@@ -379,30 +430,44 @@ class NearKit internal constructor(
         class WatchOnly : WalletError("Watch-only wallet cannot sign")
     }
 
+    /** What an [ISigner] handed to the kit got wrong. */
+    sealed class SignError(message: String) : Exception(message) {
+        /** `publicKey` is not a 32-byte Ed25519 key. */
+        class InvalidPublicKey : SignError("Signer public key is not a 32-byte Ed25519 key")
+
+        /** The signature is not 64 bytes. */
+        class InvalidSignatureLength : SignError("Signature is not 64 bytes")
+
+        /** The signature is not one of `publicKey` over the bytes the kit asked to sign. */
+        class InvalidSignature : SignError("Signature does not match the signer's public key")
+    }
+
     companion object {
         const val TOKEN_NATIVE = io.horizontalsystems.nearkit.models.TransactionTag.TOKEN_NATIVE
 
         private const val MAX_TOKEN_DECIMALS = 64
         private const val MAX_TOKEN_TEXT = 64
+        private const val OWN_KEY_DEPRECATION =
+            "Signs with a key the kit holds, made from a seed or private key. Use the overload taking an ISigner."
 
         fun signer(wallet: NearWallet): Signer? = when (wallet) {
-            is NearWallet.Seed -> Signer.getInstance(wallet.seed)
-            is NearWallet.PrivateKey -> Signer(wallet.privateKey)
+            is NearWallet.Seed -> Signer.fromPrivateKey(Signer.privateKey(wallet.seed))
+            is NearWallet.PrivateKey -> Signer.fromPrivateKey(wallet.privateKey)
             is NearWallet.WatchOnly -> null
         }
 
         /** The account the kit will use for [wallet]: the chosen named account, else the implicit one. */
         fun accountId(wallet: NearWallet): String {
             val id = when (wallet) {
-                is NearWallet.Seed -> wallet.accountId ?: Signer.getInstance(wallet.seed).publicKey.implicitAccountId
-                is NearWallet.PrivateKey -> wallet.accountId ?: Signer(wallet.privateKey).publicKey.implicitAccountId
+                is NearWallet.Seed -> wallet.accountId ?: Signer.publicKey(wallet.seed).implicitAccountId
+                is NearWallet.PrivateKey -> wallet.accountId ?: Signer.fromPrivateKey(wallet.privateKey).publicKey.implicitAccountId
                 is NearWallet.WatchOnly -> wallet.accountId
             }
             AccountId.validate(id)
             return id
         }
 
-        fun publicKey(seed: ByteArray): PublicKey = Signer.getInstance(seed).publicKey
+        fun publicKey(seed: ByteArray): PublicKey = Signer.publicKey(seed)
 
         fun getInstance(
             context: Context,

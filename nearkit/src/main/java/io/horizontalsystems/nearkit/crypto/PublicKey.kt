@@ -3,7 +3,7 @@ package io.horizontalsystems.nearkit.crypto
 /** An Ed25519 public key, shown by NEAR as `ed25519:<base58>`. The kit does not handle secp256k1 keys. */
 class PublicKey(val data: ByteArray) {
     init {
-        require(data.size == 32) { "Ed25519 public key must be 32 bytes" }
+        require(data.size == SIZE) { "Ed25519 public key must be 32 bytes" }
     }
 
     /** The NEAR-implicit account id this key controls: the 64-character lowercase hex of the key. */
@@ -16,6 +16,7 @@ class PublicKey(val data: ByteArray) {
 
     companion object {
         const val PREFIX = "ed25519:"
+        const val SIZE = 32
 
         /** Accepts `ed25519:<base58>` or bare base58. */
         fun fromString(value: String): PublicKey {

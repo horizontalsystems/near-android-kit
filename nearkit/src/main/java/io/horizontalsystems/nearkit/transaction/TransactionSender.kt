@@ -1,8 +1,10 @@
 package io.horizontalsystems.nearkit.transaction
 
 import io.horizontalsystems.nearkit.crypto.Base58
+import io.horizontalsystems.nearkit.crypto.PublicKey
 import io.horizontalsystems.nearkit.database.Storage
 import io.horizontalsystems.nearkit.models.Transaction
+import io.horizontalsystems.nearkit.network.AccessKeyView
 import io.horizontalsystems.nearkit.network.RpcError
 import io.horizontalsystems.nearkit.network.RpcProvider
 import io.horizontalsystems.nearkit.sync.TransactionConverter
@@ -33,26 +35,45 @@ class TransactionSender internal constructor(
     private val sendMutex = Mutex()
 
     /** Builds and signs without submitting. The nonce and block hash come from the chain. */
-    internal suspend fun sign(signer: Signer, receiverId: String, actions: List<Action>): SignedTransaction =
+    internal suspend fun sign(signer: ISigner, receiverId: String, actions: List<Action>): SignedTransaction =
         signWithHeight(signer, receiverId, actions).first
 
-    private suspend fun signWithHeight(signer: Signer, receiverId: String, actions: List<Action>): Pair<SignedTransaction, Long> {
-        val accessKey = rpcProvider.viewAccessKey(accountId, signer.publicKey.toString())
+    /** Fails unless [publicKey] is a full-access key of the account. */
+    internal suspend fun requireFullAccess(publicKey: PublicKey): AccessKeyView {
+        val accessKey = rpcProvider.viewAccessKey(accountId, publicKey.toString())
             ?: throw SendError.AccessKeyNotFound()
         if (!accessKey.isFullAccess) throw SendError.NotFullAccessKey()
+        return accessKey
+    }
+
+    /** Signs a NEP-413 message with a full-access key of the account. */
+    internal suspend fun sign(payload: MessagePayload, signer: ISigner): SignedMessage {
+        val publicKey = Signing.publicKey(signer)
+        val hash = payload.hash()
+        requireFullAccess(publicKey)
+        return SignedMessage(accountId, publicKey, Signing.signature(hash, signer, publicKey))
+    }
+
+    /**
+     * The signer gets only the transaction's hash; a signature that does not verify for its key
+     * and that hash throws here, before anything is submitted or recorded.
+     */
+    private suspend fun signWithHeight(signer: ISigner, receiverId: String, actions: List<Action>): Pair<SignedTransaction, Long> {
+        val publicKey = Signing.publicKey(signer)
+        val accessKey = requireFullAccess(publicKey)
 
         val tx = UnsignedTransaction(
             signerId = accountId,
-            publicKey = signer.publicKey,
+            publicKey = publicKey,
             nonce = accessKey.nonce.inc(),
             receiverId = receiverId,
             blockHash = Base58.decode(accessKey.blockHash),
             actions = actions,
         )
-        return signer.sign(tx) to accessKey.blockHeight
+        return Signing.sign(tx, signer) to accessKey.blockHeight
     }
 
-    internal suspend fun send(signer: Signer, receiverId: String, actions: List<Action>): Transaction = sendMutex.withLock {
+    internal suspend fun send(signer: ISigner, receiverId: String, actions: List<Action>): Transaction = sendMutex.withLock {
         val (signed, height) = signWithHeight(signer, receiverId, actions)
         submit(signed, referenceHeight = height)
     }
@@ -132,6 +153,9 @@ class TransactionSender internal constructor(
     sealed class SendError(message: String? = null) : Exception(message) {
         /** The account does not exist yet, or the kit's key is not one of its access keys. */
         class AccessKeyNotFound : SendError("Access key not found on the account")
+
+        /** The transaction to sign names another account or another public key than the signer's. */
+        class SignerMismatch : SendError("Transaction is for another account or key than the signer's")
 
         /** Function-call keys cannot attach deposits or call arbitrary contracts. */
         class NotFullAccessKey : SendError("Access key is not a full-access key")

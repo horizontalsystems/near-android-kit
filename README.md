@@ -34,9 +34,10 @@ transactions without any third-party NEAR SDK.
 ## Usage
 
 ```kotlin
-val seed = Mnemonic().toSeed(words)
-val accounts = NearKit.findAccounts(NearKit.publicKey(seed), Network.MainNet)   // implicit first
-val kit = NearKit.getInstance(context, NearWallet.Seed(seed, accounts.first()), Network.MainNet, walletId = "wallet-1")
+val signer: ISigner = …   // holds the key, see "Signing" below
+val accountId = Signer.address(signer.publicKey)                                 // the implicit account of the key
+val accounts = NearKit.findAccounts(PublicKey(signer.publicKey), Network.MainNet) // implicit first, then named
+val kit = NearKit.getInstance(context, NearWallet.WatchOnly(accounts.first()), Network.MainNet, walletId = "wallet-1")
 kit.watchTokens(setOf("usdt.tether-token.near"))
 kit.start()
 
@@ -46,23 +47,69 @@ kit.transactionsFlow.collect { changed -> /* new or updated Transaction records 
 
 val estimate = kit.estimateNearTransfer(to)          // fee, requiredBalance
 val max = kit.maxSendableNear(to)
-val tx = kit.sendNear(to, NearAmount.toYocto(BigDecimal("1.5")))
+val tx = kit.sendNear(to, NearAmount.toYocto(BigDecimal("1.5")), signer)
 val ftEstimate = kit.estimateFtTransfer("usdt.tether-token.near", to, BigInteger("1000000"))
 // show ftEstimate.storageDeposit to the user, then pass the confirmed estimate
-val ftTx = kit.sendFt("usdt.tether-token.near", to, BigInteger("1000000"), estimate = ftEstimate)
+val ftTx = kit.sendFt("usdt.tether-token.near", to, BigInteger("1000000"), estimate = ftEstimate, signer = signer)
 ```
 
-Watch-only: `NearWallet.WatchOnly("alice.near")`. Sends then throw `NearKit.WalletError.WatchOnly`.
+## Signing
+
+The kit never needs a seed or a private key. Everything that signs takes an `ISigner`, which the
+app implements over wherever the key lives (keystore, hardware key):
+
+```kotlin
+interface ISigner {
+    val publicKey: ByteArray                              // raw 32-byte Ed25519 key
+    suspend fun sign(message: ByteArray): ByteArray       // 64-byte signature R ‖ S
+}
+```
+
+`message` is always the 32 bytes NEAR signs: SHA-256 of the transaction's Borsh encoding
+(`Transaction.hash()`), or for NEP-413 SHA-256 of the tagged payload (`MessagePayload.hash()`).
+Sign it with pure Ed25519 as given, without hashing it again. The kit builds and hashes the
+transaction itself.
+
+```kotlin
+class KeystoreSigner(override val publicKey: ByteArray) : ISigner {
+    override suspend fun sign(message: ByteArray): ByteArray {
+        // read the key, sign, forget the key
+        val key = Ed25519PrivateKeyParameters(readKey(), 0)
+        return Ed25519Signer().run { init(true, key); update(message, 0, message.size); generateSignature() }
+    }
+}
+```
+
+`sendNear`, `sendFt`, `sendTransaction`, both `signTransaction` and `signMessage` take an `ISigner`,
+on any kit, a watch-only one included.
+
+The kit does not trust the signer. Before anything is broadcast or returned it checks that
+`publicKey` is 32 bytes, that the signature is 64 bytes and that it verifies for `publicKey` over
+the bytes it asked to sign; otherwise it throws `NearKit.SignError` (`InvalidPublicKey`,
+`InvalidSignatureLength`, `InvalidSignature`). An exception the signer throws,
+`CancellationException` included, is rethrown unchanged, and nothing is broadcast or recorded as
+pending. Sends of one kit run one at a time, so a signer that waits for the user holds back the
+next send until it answers. `signTransaction(transaction, signer)` refuses a transaction that
+names another account or another public key with `SendError.SignerMismatch`, without asking the
+signer.
+
+A kit made from `NearWallet.Seed` or `NearWallet.PrivateKey` holds the key, and its calls without a
+signer (`sendNear(to, amount)` and the others) still work and take the same path, but are
+deprecated, as are `Signer(privateKey)`, `Signer.getInstance(seed)` and `Signer.fromSecretKey`.
+`Signer.publicKey(seed)` and `NearKit.publicKey(seed)` stay for restoring a wallet. On a kit made
+from `NearWallet.WatchOnly("alice.near")` the calls without a signer throw
+`NearKit.WalletError.WatchOnly`.
 
 History per asset: `kit.getTransactions(token = NearKit.TOKEN_NATIVE)` or
 `kit.getTransactions(token = "usdt.tether-token.near")`, paged by the timestamp and hash of the
 last item. A `Transaction` carries the account's NEAR movements (`nearTransfers`,
 `nearNetChange`) and token movements (`ftTransfers`) found anywhere in its receipt tree.
 
-For dApps and swaps: `sendTransaction(receiverId, actions)`, `signTransaction(...)`, `submit(signed)`,
-and `Transaction.decode` / `SignedTransaction.decode` for Borsh payloads a dApp hands over.
-`signMessage(MessagePayload(...))` signs NEP-413 messages (`near_signMessage`); the kit never signs
-raw bytes, since a dApp could pass a transaction hash as the "message".
+For dApps and swaps: `sendTransaction(receiverId, actions, signer)`, `signTransaction(..., signer)`,
+`submit(signed)`, and `Transaction.decode` / `SignedTransaction.decode` for Borsh payloads a dApp
+hands over. `signMessage(MessagePayload(...), signer)` signs NEP-413 messages (`near_signMessage`);
+the kit never asks for a signature over bytes a dApp chose, since a dApp could pass a transaction
+hash as the "message".
 
 A send fails with `SendError.Rejected` only when no node knows the transaction. Any other error
 may come after it reached the chain, so it stays in history as pending until it resolves or
