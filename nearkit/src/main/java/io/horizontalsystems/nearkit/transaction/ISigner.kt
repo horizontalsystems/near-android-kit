@@ -64,17 +64,21 @@ internal object Signing {
     /** Asks [signer] for a signature over [message] and returns it only if it verifies. */
     suspend fun signature(message: ByteArray, signer: ISigner, publicKey: PublicKey): ByteArray {
         // the signer gets its own copy: what is verified is what the kit asked to sign
-        val signature = signer.sign(message.copyOf())
+        // and the kit keeps its own copy of the answer: what is returned is what was verified
+        val signature = signer.sign(message.copyOf()).copyOf()
         // a call cancelled while the signer worked must not go on to broadcast
         currentCoroutineContext().ensureActive()
         verify(signature, message, publicKey)
-        return signature.copyOf()
+        return signature
     }
 
     /** Signs the transaction's hash. The transaction must name the signer's key. */
     suspend fun sign(transaction: Transaction, signer: ISigner): SignedTransaction {
-        if (transaction.publicKey != publicKey(signer)) throw SendError.SignerMismatch()
-        return SignedTransaction(transaction, signature(transaction.hash(), signer, transaction.publicKey))
+        // A snapshot, decoded from the encoding: the caller may change the arrays of its
+        // transaction or actions while the signer works, and what is returned must be what was hashed
+        val snapshot = Transaction.decode(transaction.encode())
+        if (snapshot.publicKey != publicKey(signer)) throw SendError.SignerMismatch()
+        return SignedTransaction(snapshot, signature(snapshot.hash(), signer, snapshot.publicKey))
     }
 }
 

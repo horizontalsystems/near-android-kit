@@ -332,6 +332,42 @@ class ExternalSignerTest {
     }
 
     @Test
+    fun callerThatChangesItsTransactionWhileSigningGetsWhatWasSigned() = runBlocking {
+        val args = "arguments".toByteArray()
+        val blockHash = ByteArray(32) { 3 }
+        val transaction = Transaction(
+            accountId, legacySigner.publicKey, BigInteger.ONE, "bob.near", blockHash,
+            listOf(Action.FunctionCall("method", args, BigInteger.ONE, BigInteger.ZERO)),
+        )
+        val encoded = transaction.encode()
+        val hash = transaction.hash()
+        // The caller's arrays change while the signer works
+        val signer = signer { message ->
+            sign(key, message).also {
+                args.fill(0)
+                blockHash.fill(0)
+            }
+        }
+
+        val signed = kit.signTransaction(transaction, signer)
+
+        assertArrayEquals(encoded, signed.transaction.encode())
+        assertTrue(verifies(signed.signature, hash))
+        assertTrue(verifies(signed.signature, signed.transaction.hash()))
+    }
+
+    @Test
+    fun signerThatChangesItsAnswerAfterwardsDoesNotChangeTheSignature() = runBlocking {
+        var answer = ByteArray(0)
+        val signer = signer { message -> sign(key, message).also { answer = it } }
+
+        val signed = kit.signTransaction(transaction(), signer)
+        answer.fill(0)
+
+        assertTrue(verifies(signed.signature, signed.transaction.hash()))
+    }
+
+    @Test
     fun signGivenTransactionRefusesForeignSignature() {
         val transaction = transaction()
         val failure = SignerFailure()
